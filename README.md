@@ -4,7 +4,7 @@ Render 服務：dream-api
 
 ## 功能
 認證同解夢都留喺同一個 `app.py`，唔拆獨立 Auth 服務。
-- 註冊 / 登入 / 忘記密碼（SMTP 驗證碼）
+- 註冊 / 登入 / 忘記密碼（Resend 驗證碼電郵）
 - DeepSeek AI 解夢分析：`POST /api/analyze`
 - 夢境紀錄 CRUD：`/api/dream-record`、`/api/dream-records`
 
@@ -18,8 +18,10 @@ Python + Flask + pymongo + passlib
 - MONGODB_URI：MongoDB Atlas連接字串
 - JWT_SECRET_KEY：JWT簽署密鑰
 - DEEPSEEK_API_KEY：DeepSeek AI金鑰
-- EMAIL_SENDER：Gmail 寄件帳號
-- EMAIL_PASS：Gmail App Password
+- RESEND_API_KEY：Resend API 金鑰（send-only 即可）
+- EMAIL_SENDER：寄件地址。Resend 只接受已驗證網域上的地址；測試可用 `beth.t@example.com`，但只能寄到 Resend 帳戶本人電郵
+- EMAIL_FROM：可選，若設定則優先作為寄件地址
+- EMAIL_PASS：已不再用於寄信。Render free web service 封鎖對外 SMTP 埠 25、465、587
 
 ## CORS
 允許來源：https://dreamofwisdom.com、https://www.dreamofwisdom.com
@@ -29,4 +31,5 @@ Python + Flask + pymongo + passlib
 pip install -r requirements.txt
 pip install mongomock pytest
 pytest -q
+測試會 mock Resend，唔會寄真實電郵。
 ```

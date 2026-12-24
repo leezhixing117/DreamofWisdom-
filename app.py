@@ -12,8 +12,6 @@ from pymongo import MongoClient
 from pymongo.errors import PyMongoError
 import jwt
 from passlib.context import CryptContext
-import smtplib
-from email.mime.text import MIMEText
 from bson import ObjectId
 from werkzeug.exceptions import HTTPException
 
@@ -31,13 +29,15 @@ CORS(app,
      methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"]
 )
 
-# 環境變數【完全對齊Render：EMAIL_SENDER、EMAIL_PASS】
+# 環境變數：Render free 封鎖 SMTP 25/465/587，改用 Resend HTTPS
 DEEPSEEK_API_KEY = os.environ.get("DEEPSEEK_API_KEY")
 API_URL = "https://api.deepseek.com/v1/chat/completions"
 MONGODB_URI = os.environ.get("MONGODB_URI")
 JWT_SECRET_KEY = os.environ.get("JWT_SECRET_KEY")
 EMAIL_SENDER = os.environ.get("EMAIL_SENDER")
-EMAIL_PASS = os.environ.get("EMAIL_PASS")
+EMAIL_FROM = os.environ.get("EMAIL_FROM")
+RESEND_API_KEY = os.environ.get("RESEND_API_KEY")
+RESEND_API_URL = "https://api.resend.com/emails"
 
 # ===== 延遲連Mongo，減少開機RAM消耗 =====
 client = None
@@ -152,18 +152,38 @@ def token_required(func):
 
 
 # ========== AUTH模組｜之後整段cut去DreamofWisdom-Auth ==========
+def email_from_address():
+    return (EMAIL_FROM or EMAIL_SENDER or "").strip()
+
+
 def send_email(to_email, code):
-    if not EMAIL_SENDER or not EMAIL_PASS:
+    from_addr = email_from_address()
+    if not RESEND_API_KEY or not from_addr:
         raise ServiceUnavailable("伺服器未設定電郵")
-    msg = MIMEText(f"你的DreamOfWisdom驗證碼：{code}\n有效期15分鐘", "plain", "utf-8")
-    msg["Subject"] = "DreamOfWisdom 驗證碼"
-    msg["From"] = EMAIL_SENDER
-    msg["To"] = to_email
-    print("[SMTP嘗試寄信]")
-    with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=10) as server:
-        server.login(EMAIL_SENDER, EMAIL_PASS)
-        server.send_message(msg)
-    print("[SMTP成功] 已寄出驗證碼")
+    payload = {
+        "from": from_addr,
+        "to": [to_email],
+        "subject": "DreamOfWisdom 驗證碼",
+        "text": f"你的DreamOfWisdom驗證碼：{code}\n有效期15分鐘",
+    }
+    print("[Resend嘗試寄信]")
+    try:
+        resp = requests.post(
+            RESEND_API_URL,
+            headers={
+                "Authorization": f"Bearer {RESEND_API_KEY}",
+                "Content-Type": "application/json",
+            },
+            json=payload,
+            timeout=15,
+        )
+    except requests.RequestException:
+        print("[Resend失敗] 網絡錯誤")
+        raise
+    if resp.status_code not in (200, 201):
+        print("[Resend失敗]", resp.status_code)
+        raise RuntimeError("Resend send failed")
+    print("[Resend成功] 已寄出驗證碼")
 
 
 @app.route("/api/send-register-code", methods=["POST"])
@@ -199,7 +219,7 @@ def send_register_code():
         except Exception:
             verify_col.delete_many({"email": email, "type": "register"})
             print("[send_register_code 錯誤] 發送電郵失敗")
-            return jsonify({"message": "發送電郵失敗，檢查SMTP設定"}), 500
+            return jsonify({"message": "發送電郵失敗，檢查電郵設定"}), 500
         return jsonify({"message": "驗證碼已發送到你的電郵"})
     except ServiceUnavailable:
         raise
