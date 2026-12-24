@@ -13,7 +13,7 @@ def appmod(monkeypatch):
     monkeypatch.setenv("JWT_SECRET_KEY", "test-secret-key")
     monkeypatch.setenv("DEEPSEEK_API_KEY", "test-deepseek-key")
     monkeypatch.setenv("EMAIL_SENDER", "noreply@example.com")
-    monkeypatch.setenv("EMAIL_PASS", "app-password")
+    monkeypatch.setenv("RESEND_API_KEY", "re_test_key")
 
     import app as module
     importlib.reload(module)
@@ -28,7 +28,8 @@ def appmod(monkeypatch):
     module.JWT_SECRET_KEY = "test-secret-key"
     module.DEEPSEEK_API_KEY = "test-deepseek-key"
     module.EMAIL_SENDER = "noreply@example.com"
-    module.EMAIL_PASS = "app-password"
+    module.EMAIL_FROM = None
+    module.RESEND_API_KEY = "re_test_key"
     return module
 
 
@@ -196,3 +197,123 @@ def test_reset_password_alias_and_hashed_update(client, appmod):
 def test_test_email_endpoint_disabled(client):
     response = client.get("/api/test-email")
     assert response.status_code == 404
+
+
+def _resend_ok():
+    fake = Mock()
+    fake.status_code = 200
+    fake.json.return_value = {"id": "email_123"}
+    return fake
+
+
+def test_send_email_uses_resend_https(appmod):
+    with patch.object(appmod.requests, "post", return_value=_resend_ok()) as post:
+        appmod.send_email("newuser@example.com", "123456")
+    assert post.call_count == 1
+    args, kwargs = post.call_args
+    assert args[0] == "https://api.resend.com/emails"
+    assert kwargs["headers"]["Authorization"] == "Bearer re_test_key"
+    assert kwargs["json"]["from"] == "noreply@example.com"
+    assert kwargs["json"]["to"] == ["newuser@example.com"]
+    assert "123456" in kwargs["json"]["text"]
+    assert kwargs["timeout"] == 15
+
+
+def test_register_code_sends_via_resend_and_keeps_hashed_password(client, appmod):
+    with patch.object(appmod.requests, "post", return_value=_resend_ok()) as post:
+        send = client.post("/api/send-register-code", json={
+            "email": "fresh@example.com",
+            "password": "secret12",
+            "displayName": "新用戶"
+        })
+    assert send.status_code == 200
+    assert send.get_json()["message"] == "驗證碼已發送到你的電郵"
+    assert post.call_args.kwargs["json"]["to"] == ["fresh@example.com"]
+    pending = appmod.verify_col.find_one({"email": "fresh@example.com", "type": "register"})
+    assert pending is not None
+    assert "password" not in pending
+    assert pending["password_hash"] != "secret12"
+    assert pending["code"] not in send.get_data(as_text=True)
+
+
+def test_register_code_resend_failure_returns_json_500_and_clears_pending(client, appmod):
+    fake = Mock()
+    fake.status_code = 403
+    with patch.object(appmod.requests, "post", return_value=fake):
+        send = client.post("/api/send-register-code", json={
+            "email": "blocked@example.com",
+            "password": "secret12"
+        })
+    assert send.status_code == 500
+    assert send.is_json
+    assert send.get_json()["message"] == "發送電郵失敗，檢查電郵設定"
+    assert appmod.verify_col.find_one({"email": "blocked@example.com", "type": "register"}) is None
+
+
+def test_register_missing_resend_key_returns_503(client, appmod):
+    appmod.RESEND_API_KEY = None
+    send = client.post("/api/send-register-code", json={
+        "email": "nokey@example.com",
+        "password": "secret12"
+    })
+    assert send.status_code == 503
+    assert send.get_json()["message"] == "伺服器未設定電郵"
+    assert appmod.verify_col.find_one({"email": "nokey@example.com", "type": "register"}) is None
+
+
+def test_reset_code_uses_same_resend_path(client, appmod):
+    appmod.user_col.insert_one({
+        "email": "reset2@example.com",
+        "password_hash": appmod.pwd_context.hash("oldpass1"),
+        "star_coins": 6,
+        "createdAt": datetime.utcnow()
+    })
+    with patch.object(appmod.requests, "post", return_value=_resend_ok()) as post:
+        send = client.post("/api/send-reset-code", json={"email": "reset2@example.com"})
+    assert send.status_code == 200
+    assert send.get_json()["message"] == "重設密碼驗證碼已發送"
+    assert post.call_args.args[0] == "https://api.resend.com/emails"
+    assert post.call_args.kwargs["json"]["to"] == ["reset2@example.com"]
+    pending = appmod.verify_col.find_one({"email": "reset2@example.com", "type": "reset"})
+    assert pending is not None
+    assert pending["code"] not in send.get_data(as_text=True)
+
+
+def test_reset_code_resend_failure_returns_json_500(client, appmod):
+    appmod.user_col.insert_one({
+        "email": "resetfail@example.com",
+        "password_hash": appmod.pwd_context.hash("oldpass1"),
+        "star_coins": 6,
+        "createdAt": datetime.utcnow()
+    })
+    fake = Mock()
+    fake.status_code = 401
+    with patch.object(appmod.requests, "post", return_value=fake):
+        send = client.post("/api/send-reset-code", json={"email": "resetfail@example.com"})
+    assert send.status_code == 500
+    assert send.get_json()["message"] == "發送電郵失敗"
+    assert appmod.verify_col.find_one({"email": "resetfail@example.com", "type": "reset"}) is None
+
+
+def test_email_from_overrides_sender(appmod):
+    appmod.EMAIL_FROM = "DreamOfWisdom <codes@example.com>"
+    with patch.object(appmod.requests, "post", return_value=_resend_ok()) as post:
+        appmod.send_email("newuser@example.com", "654321")
+    assert post.call_args.kwargs["json"]["from"] == "DreamOfWisdom <codes@example.com>"
+
+
+def test_existing_email_register_does_not_send(client, appmod):
+    appmod.user_col.insert_one({
+        "email": "taken@example.com",
+        "password_hash": appmod.pwd_context.hash("secret12"),
+        "star_coins": 6,
+        "createdAt": datetime.utcnow()
+    })
+    with patch.object(appmod.requests, "post") as post:
+        send = client.post("/api/send-register-code", json={
+            "email": "taken@example.com",
+            "password": "secret12"
+        })
+    assert send.status_code == 400
+    assert send.get_json()["message"] == "此電郵已經註冊"
+    post.assert_not_called()
