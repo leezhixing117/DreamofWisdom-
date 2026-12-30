@@ -26,7 +26,7 @@ CORS(app,
      ],
      supports_credentials=True,
      allow_headers=["Content-Type", "Authorization"],
-     methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"]
+     methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
 )
 
 # 環境變數：Render free 封鎖 SMTP 25/465/587，改用 Resend HTTPS
@@ -58,6 +58,27 @@ def json_body():
     return data if isinstance(data, dict) else {}
 
 
+PROTECTED_SUPER_ADMIN_EMAILS = {
+    "leezhixing117@gmail.com",
+    "mysticblaza@gmail.com",
+}
+ALLOWED_MEMBER_ROLES = {"free", "paid", "admin", "super_admin"}
+
+
+def normalize_email(email):
+    return str(email or "").strip().lower()
+
+
+def is_protected_super_admin_email(email):
+    return normalize_email(email) in PROTECTED_SUPER_ADMIN_EMAILS
+
+
+def display_member_role(role):
+    if not role or role == "user":
+        return "free"
+    return role
+
+
 def public_user(user):
     if not user:
         return None
@@ -74,6 +95,26 @@ def public_user(user):
     if user.get("createdAt") is not None:
         payload["createdAt"] = user.get("createdAt")
     return payload
+
+
+def admin_user_payload(user):
+    if not user:
+        return None
+    email = user.get("email", "")
+    return {
+        "id": str(user["_id"]),
+        "email": email,
+        "displayName": user.get("displayName") or (email.split("@")[0] if email else ""),
+        "role": display_member_role(user.get("role")),
+        "star_coins": user.get("star_coins", 0),
+    }
+
+
+def parse_object_id(value):
+    try:
+        return ObjectId(value)
+    except Exception:
+        return None
 
 
 def issue_token(user):
@@ -148,6 +189,26 @@ def token_required(func):
             return jsonify({"message": "Token無效"}), 401
         return func(current_user_id, *args, **kwargs)
     return wrapper
+
+
+def super_admin_required(func):
+    @wraps(func)
+    def wrapper(current_user_id, *args, **kwargs):
+        _, users, _ = get_db_collections()
+        actor_id = parse_object_id(current_user_id)
+        if actor_id is None:
+            return jsonify({"message": "用戶不存在"}), 404
+        try:
+            actor = users.find_one({"_id": actor_id}, {"password_hash": 0, "password": 0})
+        except PyMongoError:
+            raise ServiceUnavailable("資料庫暫時無法連線")
+        if not actor:
+            return jsonify({"message": "用戶不存在"}), 404
+        # Authorization uses the stored role, never a client-supplied role header.
+        if actor.get("role") != "super_admin":
+            return jsonify({"message": "只有高級管理員可以管理會員"}), 403
+        return func(current_user_id, actor, *args, **kwargs)
+    return token_required(wrapper)
 # ====================================================================
 
 
@@ -371,6 +432,73 @@ def reset_password():
 @app.route("/api/test-email", methods=["GET"])
 def test_email():
     return jsonify({"message": "此測試接口已停用"}), 404
+
+
+@app.route("/api/admin/users", methods=["GET"])
+@super_admin_required
+def admin_list_users(current_user_id, actor):
+    _, users, _ = get_db_collections()
+    try:
+        docs = list(users.find({}, {"password_hash": 0, "password": 0}))
+    except PyMongoError:
+        raise ServiceUnavailable("資料庫暫時無法連線")
+    return jsonify({"users": [admin_user_payload(doc) for doc in docs]})
+
+
+@app.route("/api/admin/users/<user_id>/role", methods=["PUT", "PATCH"])
+@super_admin_required
+def admin_update_user_role(current_user_id, actor, user_id):
+    _, users, _ = get_db_collections()
+    target_id = parse_object_id(user_id)
+    if target_id is None:
+        return jsonify({"message": "ID格式錯誤"}), 400
+    data = json_body()
+    new_role = data.get("role")
+    if new_role not in ALLOWED_MEMBER_ROLES:
+        return jsonify({"message": "會員等級無效"}), 400
+    try:
+        target = users.find_one({"_id": target_id}, {"password_hash": 0, "password": 0})
+    except PyMongoError:
+        raise ServiceUnavailable("資料庫暫時無法連線")
+    if not target:
+        return jsonify({"message": "用戶不存在"}), 404
+    if is_protected_super_admin_email(target.get("email")) and new_role != "super_admin":
+        return jsonify({"message": "不能降低指定高級管理員的會員等級"}), 403
+    try:
+        users.update_one({"_id": target_id}, {"$set": {"role": new_role}})
+        updated = users.find_one({"_id": target_id}, {"password_hash": 0, "password": 0})
+    except PyMongoError:
+        raise ServiceUnavailable("資料庫暫時無法連線")
+    return jsonify({
+        "message": "會員等級已更新",
+        "user": admin_user_payload(updated)
+    })
+
+
+@app.route("/api/admin/users/<user_id>", methods=["DELETE"])
+@super_admin_required
+def admin_delete_user(current_user_id, actor, user_id):
+    _, users, _ = get_db_collections()
+    target_id = parse_object_id(user_id)
+    if target_id is None:
+        return jsonify({"message": "ID格式錯誤"}), 400
+    if str(target_id) == str(actor.get("_id")) or str(user_id) == str(current_user_id):
+        return jsonify({"message": "不能刪除自己的帳戶"}), 403
+    try:
+        target = users.find_one({"_id": target_id}, {"password_hash": 0, "password": 0})
+    except PyMongoError:
+        raise ServiceUnavailable("資料庫暫時無法連線")
+    if not target:
+        return jsonify({"message": "用戶不存在"}), 404
+    if is_protected_super_admin_email(target.get("email")):
+        return jsonify({"message": "不能刪除指定高級管理員帳戶"}), 403
+    try:
+        result = users.delete_one({"_id": target_id})
+    except PyMongoError:
+        raise ServiceUnavailable("資料庫暫時無法連線")
+    if result.deleted_count == 0:
+        return jsonify({"message": "用戶不存在"}), 404
+    return jsonify({"message": "會員已刪除", "id": str(target_id)})
 # ====================================================================
 
 

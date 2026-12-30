@@ -7,6 +7,10 @@ Render 服務：dream-api
 - 註冊 / 登入 / 忘記密碼（Resend 驗證碼電郵）
 - DeepSeek AI 解夢分析：`POST /api/analyze`
 - 夢境紀錄 CRUD：`/api/dream-record`、`/api/dream-records`
+- 高級管理員會員管理（需登入 JWT，並以資料庫內 `role=super_admin` 授權）：
+  - `GET /api/admin/users`
+  - `PUT` 或 `PATCH /api/admin/users/<id>/role`
+  - `DELETE /api/admin/users/<id>`
 
 ## 技術
 Python + Flask + pymongo + passlib

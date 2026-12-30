@@ -317,3 +317,206 @@ def test_existing_email_register_does_not_send(client, appmod):
     assert send.status_code == 400
     assert send.get_json()["message"] == "此電郵已經註冊"
     post.assert_not_called()
+
+
+SUPER_ADMIN_A = "leezhixing117@gmail.com"
+SUPER_ADMIN_B = "mysticblaza@gmail.com"
+
+
+def insert_user(appmod, email, role=None, star_coins=6, display_name=None, password="secret12"):
+    doc = {
+        "email": email,
+        "password_hash": appmod.pwd_context.hash(password),
+        "star_coins": star_coins,
+        "createdAt": datetime.utcnow(),
+    }
+    if role is not None:
+        doc["role"] = role
+    if display_name:
+        doc["displayName"] = display_name
+    inserted = appmod.user_col.insert_one(doc)
+    doc["_id"] = inserted.inserted_id
+    return doc
+
+
+def login_token(client, email, password="secret12"):
+    response = client.post("/api/login", json={"email": email, "password": password})
+    assert response.status_code == 200
+    return response.get_json()["token"]
+
+
+def test_admin_users_require_token(client):
+    listed = client.get("/api/admin/users")
+    assert listed.status_code == 401
+    updated = client.put("/api/admin/users/abc/role", json={"role": "paid"})
+    assert updated.status_code == 401
+    deleted = client.delete("/api/admin/users/abc")
+    assert deleted.status_code == 401
+
+
+def test_non_super_admin_cannot_manage_members(client, appmod):
+    member = insert_user(appmod, "member@example.com", role="paid")
+    admin = insert_user(appmod, "admin@example.com", role="admin")
+    target = insert_user(appmod, "target@example.com", role="free")
+    member_token = login_token(client, "member@example.com")
+    admin_token = login_token(client, "admin@example.com")
+
+    for token in (member_token, admin_token):
+        headers = auth_header(token)
+        headers["X-Role"] = "super_admin"
+        listed = client.get("/api/admin/users", headers=headers)
+        assert listed.status_code == 403
+        updated = client.patch(
+            f"/api/admin/users/{target['_id']}/role",
+            json={"role": "admin"},
+            headers=headers,
+        )
+        assert updated.status_code == 403
+        deleted = client.delete(f"/api/admin/users/{target['_id']}", headers=headers)
+        assert deleted.status_code == 403
+
+    stored = appmod.user_col.find_one({"_id": target["_id"]})
+    assert stored["role"] == "free"
+    assert appmod.user_col.find_one({"_id": member["_id"]}) is not None
+    assert appmod.user_col.find_one({"_id": admin["_id"]}) is not None
+
+
+def test_super_admin_lists_real_users_without_secrets(client, appmod):
+    insert_user(appmod, SUPER_ADMIN_A, role="super_admin", display_name="站長")
+    insert_user(appmod, "legacy@example.com", star_coins=3)
+    insert_user(appmod, "named@example.com", role="user", display_name="夢友", star_coins=9)
+    token = login_token(client, SUPER_ADMIN_A)
+
+    response = client.get("/api/admin/users", headers=auth_header(token))
+    assert response.status_code == 200
+    body = response.get_json()
+    users = body["users"]
+    assert len(users) == 3
+    by_email = {item["email"]: item for item in users}
+
+    legacy = by_email["legacy@example.com"]
+    assert set(legacy.keys()) == {"id", "email", "displayName", "role", "star_coins"}
+    assert legacy["role"] == "free"
+    assert legacy["displayName"] == "legacy"
+    assert legacy["star_coins"] == 3
+
+    named = by_email["named@example.com"]
+    assert named["role"] == "free"
+    assert named["displayName"] == "夢友"
+    assert named["star_coins"] == 9
+
+    owner = by_email[SUPER_ADMIN_A]
+    assert owner["role"] == "super_admin"
+    assert owner["displayName"] == "站長"
+
+    raw = response.get_data(as_text=True)
+    assert "password_hash" not in raw
+    assert "password" not in raw
+
+
+def test_super_admin_can_change_member_role_and_store_chosen_value(client, appmod):
+    insert_user(appmod, SUPER_ADMIN_B, role="super_admin")
+    target = insert_user(appmod, "upgrade@example.com")
+    token = login_token(client, SUPER_ADMIN_B)
+
+    put_response = client.put(
+        f"/api/admin/users/{target['_id']}/role",
+        json={"role": "paid"},
+        headers=auth_header(token),
+    )
+    assert put_response.status_code == 200
+    put_body = put_response.get_json()
+    assert put_body["user"]["role"] == "paid"
+    assert put_body["user"]["id"] == str(target["_id"])
+    assert "password_hash" not in put_body["user"]
+    stored = appmod.user_col.find_one({"_id": target["_id"]})
+    assert stored["role"] == "paid"
+    assert stored["password_hash"]
+
+    patch_response = client.patch(
+        f"/api/admin/users/{target['_id']}/role",
+        json={"role": "admin"},
+        headers=auth_header(token),
+    )
+    assert patch_response.status_code == 200
+    assert patch_response.get_json()["user"]["role"] == "admin"
+    assert appmod.user_col.find_one({"_id": target["_id"]})["role"] == "admin"
+
+
+def test_invalid_role_and_missing_user_are_rejected(client, appmod):
+    insert_user(appmod, SUPER_ADMIN_A, role="super_admin")
+    target = insert_user(appmod, "keep@example.com", role="free")
+    token = login_token(client, SUPER_ADMIN_A)
+    headers = auth_header(token)
+
+    bad_role = client.put(
+        f"/api/admin/users/{target['_id']}/role",
+        json={"role": "user"},
+        headers=headers,
+    )
+    assert bad_role.status_code == 400
+    assert appmod.user_col.find_one({"_id": target["_id"]})["role"] == "free"
+
+    missing = client.patch(
+        "/api/admin/users/64b64b64b64b64b64b64b64b/role",
+        json={"role": "paid"},
+        headers=headers,
+    )
+    assert missing.status_code == 404
+
+    bad_id = client.delete("/api/admin/users/not-an-id", headers=headers)
+    assert bad_id.status_code == 400
+
+
+def test_protected_super_admins_cannot_be_demoted_or_deleted(client, appmod):
+    owner = insert_user(appmod, SUPER_ADMIN_A, role="super_admin")
+    partner = insert_user(appmod, SUPER_ADMIN_B, role="super_admin")
+    token = login_token(client, SUPER_ADMIN_A)
+    headers = auth_header(token)
+
+    demote_self = client.put(
+        f"/api/admin/users/{owner['_id']}/role",
+        json={"role": "admin"},
+        headers=headers,
+    )
+    assert demote_self.status_code == 403
+    demote_partner = client.patch(
+        f"/api/admin/users/{partner['_id']}/role",
+        json={"role": "free"},
+        headers=headers,
+    )
+    assert demote_partner.status_code == 403
+    delete_self = client.delete(f"/api/admin/users/{owner['_id']}", headers=headers)
+    assert delete_self.status_code == 403
+    delete_partner = client.delete(f"/api/admin/users/{partner['_id']}", headers=headers)
+    assert delete_partner.status_code == 403
+
+    assert appmod.user_col.find_one({"_id": owner["_id"]})["role"] == "super_admin"
+    assert appmod.user_col.find_one({"_id": partner["_id"]})["role"] == "super_admin"
+
+
+def test_super_admin_can_delete_other_member_but_not_self(client, appmod):
+    actor = insert_user(appmod, "promoted@example.com", role="super_admin")
+    target = insert_user(appmod, "remove-me@example.com", role="paid")
+    token = login_token(client, "promoted@example.com")
+    headers = auth_header(token)
+
+    self_delete = client.delete(f"/api/admin/users/{actor['_id']}", headers=headers)
+    assert self_delete.status_code == 403
+    assert appmod.user_col.find_one({"_id": actor["_id"]}) is not None
+
+    deleted = client.delete(f"/api/admin/users/{target['_id']}", headers=headers)
+    assert deleted.status_code == 200
+    assert deleted.get_json()["id"] == str(target["_id"])
+    assert appmod.user_col.find_one({"_id": target["_id"]}) is None
+    assert appmod.user_col.find_one({"email": "remove-me@example.com"}) is None
+
+
+def test_login_still_defaults_missing_role_to_user(client, appmod):
+    insert_user(appmod, "plain@example.com")
+    response = client.post("/api/login", json={"email": "plain@example.com", "password": "secret12"})
+    assert response.status_code == 200
+    body = response.get_json()
+    assert body["user"]["role"] == "user"
+    assert "password_hash" not in body
+    assert "password" not in body["user"]
