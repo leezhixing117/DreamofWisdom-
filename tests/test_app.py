@@ -98,7 +98,7 @@ def test_register_login_me_and_no_plaintext_password(client, appmod):
     stored = appmod.user_col.find_one({"email": "user@example.com"})
     assert "password" not in stored
     assert stored["password_hash"] != "secret12"
-    assert stored["star_coins"] == 6
+    assert stored["star_coins"] == 3
     assert "createdAt" in stored
 
     login = client.post("/api/login", json={"email": "user@example.com", "password": "secret12"})

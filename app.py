@@ -310,7 +310,7 @@ def verify_register():
         user_doc = {
             "email": email,
             "password_hash": hash_pw,
-            "star_coins": 6,
+            "star_coins": 3,
             "createdAt": datetime.utcnow()
         }
         if display_name:
@@ -324,7 +324,7 @@ def verify_register():
             "message": "註冊成功，可以登入",
             "token": token,
             "email": email,
-            "star_coins": 6,
+            "star_coins": 3,
             "user": user_payload
         })
     except ServiceUnavailable:
